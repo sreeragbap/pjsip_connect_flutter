@@ -446,7 +446,9 @@ class AccountModel implements IPjsipConnectData {
   /// Audio/video encryption setting (by default disabled)
   SecureMedia? secureMedia;
 
-  /// STUN Server
+  /// STUN Server used to put the public address of the call media in SDP.
+  /// Format 'host:port', several can be separated by commas (tried in order).
+  /// By default not set, STUN is disabled for the account.
   String? stunServer;
 
   /// TURN Server

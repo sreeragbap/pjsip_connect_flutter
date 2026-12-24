@@ -39,6 +39,7 @@ import org.pjsip.pjsua2.OnRegStateParam
 import org.pjsip.pjsua2.SendInstantMessageParam
 import org.pjsip.pjsua2.SipHeader
 import org.pjsip.pjsua2.SrtpOpt
+import org.pjsip.pjsua2.StringVector
 import org.pjsip.pjsua2.IntVector
 import org.pjsip.pjsua2.pjmedia_srtp_keying_method
 import org.pjsip.pjsua2.ToneDigit
@@ -55,6 +56,7 @@ import org.pjsip.pjsua2.pjsip_status_code
 import org.pjsip.pjsua2.pjsip_transport_type_e
 import org.pjsip.pjsua2.pjsua_call_flag
 import org.pjsip.pjsua2.pjsua_call_media_status
+import org.pjsip.pjsua2.pjsua_stun_use
 import org.pjsip.pjsua2.pjsua_call_vid_strm_op
 import org.pjsip.pjsua2.pjsua_dtmf_method
 import java.io.File
@@ -143,6 +145,8 @@ class SipCore(private val appContext: Context) {
   private val buddies = java.util.concurrent.ConcurrentHashMap<Int, PjBuddy>()         // wire subscrId -> buddy
   private val renderers = java.util.concurrent.ConcurrentHashMap<Int, IVideoRenderer>()// callId -> renderer
   private var nextAccId = 1
+  /** STUN servers the endpoint currently uses (comma-separated), null if none. */
+  private var stunServers: String? = null
   private var nextPlayerId = 1
   private var nextSubscrId = 1
   private var nextMsgId = 1
@@ -261,6 +265,7 @@ class SipCore(private val appContext: Context) {
     stopNetworkMonitor()
     return run {
       isInitialized = false
+      stunServers = null
       calls.clear(); players.clear(); recorders.clear(); buddies.clear(); accounts.clear()
       ep?.libDestroy()
       ep?.delete()
@@ -407,8 +412,12 @@ class SipCore(private val appContext: Context) {
       cfg.natConfig.turnPasswordType = 0
       cfg.natConfig.turnPassword = a.turnPassword ?: ""
     }
-    // Note: pjsua2 STUN is endpoint-level; per-account stunServer is applied by
-    // enabling SIP/media STUN use when configured (server set at init in P5).
+    // The server list is endpoint-level (see applyStunServers); whether media
+    // uses it is per account, so an account without stunServer is unaffected.
+    // RETRY also re-resolves the server when an earlier lookup failed (offline).
+    cfg.natConfig.mediaStunUse =
+      if (a.stunServer.isNullOrBlank()) pjsua_stun_use.PJSUA_STUN_USE_DISABLED
+      else pjsua_stun_use.PJSUA_STUN_RETRY_ON_FAILURE
 
     // srtpUse OPTIONAL (1), not MANDATORY (2): OPTIONAL still offers SRTP on
     // outgoing calls, but ACCEPTS a plain-RTP *incoming* call instead of failing
@@ -437,6 +446,23 @@ class SipCore(private val appContext: Context) {
     cfg.videoConfig.autoShowIncoming = true
     cfg.videoConfig.autoTransmitOutgoing = a.upgradeToVideo == AccData.UpgradeToVideoMode.SendRecv
     return cfg
+  }
+
+  /**
+   * Hands the account's STUN server(s), "host:port" separated by commas, to the
+   * endpoint. Does not wait for the lookup, and a failure never blocks the
+   * account: the engine then falls back to the local address.
+   */
+  private fun applyStunServers(a: AccData) {
+    val wanted = a.stunServer?.trim()?.takeIf { it.isNotEmpty() } ?: return
+    if (wanted == stunServers) return
+    try {
+      val servers = StringVector()
+      wanted.split(',').map { it.trim() }.filter { it.isNotEmpty() }.forEach { servers.add(it) }
+      if (servers.isEmpty()) return
+      ep?.natUpdateStunServers(servers, false)
+      stunServers = wanted
+    } catch (t: Throwable) { Log.w(TAG, "applyStunServers: $t") }
   }
 
   private fun applyCodecPriorities(a: AccData) {
@@ -468,6 +494,7 @@ class SipCore(private val appContext: Context) {
     return try {
       exec {
         val acc = PjAccount(nextAccId, accData)
+        applyStunServers(accData)
         acc.create(buildAccountConfig(accData))
         applyCodecPriorities(accData)
         accounts[acc.wireId] = acc
@@ -481,6 +508,7 @@ class SipCore(private val appContext: Context) {
   fun accountUpdate(accData: AccData, accId: Int): Int = run {
     val acc = accounts[accId] ?: throw Exception("Account $accId not found")
     acc.accData = accData
+    applyStunServers(accData)
     acc.modify(buildAccountConfig(accData))
   }
 

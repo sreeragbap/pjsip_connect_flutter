@@ -141,6 +141,7 @@ struct Engine {
     std::map<int, __strong UIView*> callViews;
     std::deque<int> pendingMsgIds;
     int nextAccId = 1;
+    std::string stunServers; // STUN servers the endpoint uses, comma-separated
     int nextPlayerId = 1;
     int nextSubscrId = 1;
     int nextMsgId = 1;
@@ -475,6 +476,7 @@ void CoreBuddy::onBuddyState() {
     if (!_eng->initialized) return kErrorCodeEOK;
     try {
         _eng->initialized = false;
+        _eng->stunServers.clear();
         _eng->calls.clear();
         _eng->players.clear();
         _eng->recorders.clear();
@@ -663,6 +665,11 @@ static AccountConfig buildAccountConfig(SipCoreAccData *a) {
     cfg.natConfig.contactRewriteUse = (a.rewriteContactIp == nil || a.rewriteContactIp.boolValue) ? 2 : 0;
     if (a.keepAliveTime && a.keepAliveTime.intValue > 0)
         cfg.natConfig.udpKaIntervalSec = a.keepAliveTime.intValue;
+    // The server list is endpoint-level (see applyStunServers:); whether media
+    // uses it is per account, so an account without stunServer is unaffected.
+    // RETRY also re-resolves the server when an earlier lookup failed (offline).
+    cfg.natConfig.mediaStunUse = a.stunServer.length ? PJSUA_STUN_RETRY_ON_FAILURE
+                                                     : PJSUA_STUN_USE_DISABLED;
     if (a.turnServer.length) {
         cfg.natConfig.turnEnabled = true;
         cfg.natConfig.turnServer = cpp(a.turnServer);
@@ -692,6 +699,24 @@ static AccountConfig buildAccountConfig(SipCoreAccData *a) {
     cfg.videoConfig.autoTransmitOutgoing =
         (a.upgradeToVideo && a.upgradeToVideo.intValue == UpgradeToVideoModeSendRecv);
     return cfg;
+}
+
+// Hands the account's STUN server(s), "host:port" separated by commas, to the
+// endpoint. Does not wait for the lookup, and a failure never blocks the
+// account: the engine then falls back to the local address.
+- (void)applyStunServers:(SipCoreAccData*)a {
+    if (!a.stunServer.length || _eng->stunServers == cpp(a.stunServer)) return;
+    try {
+        StringVector servers;
+        for (NSString *part in [a.stunServer componentsSeparatedByString:@","]) {
+            NSString *s = [part stringByTrimmingCharactersInSet:
+                           [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (s.length) servers.push_back(cpp(s));
+        }
+        if (servers.empty()) return;
+        _eng->ep->natUpdateStunServers(servers, false);
+        _eng->stunServers = cpp(a.stunServer);
+    } catch (Error &err) { NSLog(@"[SipCore] applyStunServers: %s", err.info().c_str()); }
 }
 
 - (void)applyCodecPriorities:(SipCoreAccData*)a {
@@ -728,6 +753,7 @@ static AccountConfig buildAccountConfig(SipCoreAccData *a) {
     try {
         CoreAccount *acc = new CoreAccount(_eng, _eng->nextAccId);
         acc->server = cpp(accData.sipServer);
+        [self applyStunServers:accData];
         acc->create(buildAccountConfig(accData));
         [self applyCodecPriorities:accData];
         _eng->accounts[acc->wireId] = acc;
